@@ -5,6 +5,7 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {TimeLockMerkleDropH14} from "../src/TimeLockMerkleDropH14.sol";
 import {DropFixture} from "./utils/DropFixture.sol";
+import {MerkleTreeLib} from "./utils/MerkleTreeLib.sol";
 
 /// @dev Stands in for an owner wallet that is a contract: it sweeps to itself and tries to sweep again from
 /// inside the ETH transfer.
@@ -396,31 +397,112 @@ contract TimeLockMerkleDropH14Test is DropFixture {
         _assertClaimed(drop, 1, bob, leaves[0], UNLOCK_AT);
     }
 
-    /// @dev README, same section: `MerkleProof.verify` with an empty proof holds when the leaf is the root
-    /// itself. That is how a one-leaf tree is claimed, and it is also open to anyone who reads the root.
-    function test_Documented_RootWithEmptyProofVerifies() public {
+    /// @dev README, same section: nothing separates a leaf from an inner node, so each element of a broadcast
+    /// proof is itself accepted as a `leaf`, with the rest of the path. Here the tree is four leaves:
+    /// n01 = pair(l0, l1), n23 = pair(l2, l3), root = pair(n01, n23).
+    function test_Documented_InnerNodeIsAcceptedAsLeaf() public {
+        bytes32[] memory four = new bytes32[](4);
+        for (uint256 i; i < 4; ++i) {
+            four[i] = _leafOf(i);
+        }
+        TimeLockMerkleDropH14 small = _deployWithRoot(MerkleTreeLib.root(four));
+        bytes32[] memory proofTwo = MerkleTreeLib.proof(four, 2); // [l3, n01]
+        assertEq(proofTwo.length, 2);
+        bytes32 n01 = proofTwo[1];
+        bytes32[] memory proofOfN01 = new bytes32[](1);
+        proofOfN01[0] = MerkleTreeLib.hashPair(four[2], four[3]); // n23
+
+        vm.warp(UNLOCK_AT);
+        vm.prank(bob);
+        small.claim(77, n01, proofOfN01);
+        _assertClaimed(small, 77, bob, n01, UNLOCK_AT);
+    }
+
+    /// @dev README, same section: the caller is not part of what is proven, so a copy of a pending claim that
+    /// lands first takes the index and the original reverts.
+    function test_Documented_PendingClaimCanBeCopied() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory proof = _proofOf(2);
+        vm.prank(bob); // bob saw alice's transaction and sent the same calldata first
+        drop.claim(2, leaves[2], proof);
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH14.AlreadyClaimed.selector);
+        drop.claim(2, leaves[2], proof);
+        _assertClaimed(drop, 2, bob, leaves[2], UNLOCK_AT);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    CLAIM: AN EMPTY PROOF NEVER CLAIMS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev `MERKLE_ROOT` is public and `MerkleProof.verify([], root, root)` is true. The bare check
+    /// (`verifyLeaf`) keeps saying so, as the brief defines it; `claim` refuses it, so knowing the root alone
+    /// claims nothing.
+    function test_Claim_RootWithEmptyProofReverts() public {
         bytes32[] memory none = new bytes32[](0);
         assertTrue(realDrop.verifyLeaf(PRODUCTION_ROOT, none));
         assertTrue(MerkleProof.verify(none, PRODUCTION_ROOT, PRODUCTION_ROOT));
+
+        uint256[5] memory indices = [uint256(0), 1, 11, 256, type(uint256).max];
+        uint256[3] memory times = [UNLOCK_AT, UNLOCK_AT + 12 hours, EXPIRES_AT - 1];
+        for (uint256 t; t < times.length; ++t) {
+            vm.warp(times[t]);
+            for (uint256 i; i < indices.length; ++i) {
+                vm.prank(alice);
+                vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+                realDrop.claim(indices[i], PRODUCTION_ROOT, none);
+                _assertUnclaimed(realDrop, indices[i]);
+            }
+        }
+    }
+
+    /// @dev The same on the patched fixture, whose root has a known tree behind it: the root alone claims
+    /// nothing, and the indices stay free for the real leaves.
+    function test_Claim_RootWithEmptyProofReverts_KnownTree() public {
+        bytes32[] memory none = new bytes32[](0);
+        vm.warp(UNLOCK_AT);
+        for (uint256 i; i < TREE_SIZE; ++i) {
+            vm.prank(bob);
+            vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+            drop.claim(i, testRoot, none);
+        }
+        for (uint256 i; i < TREE_SIZE; ++i) {
+            vm.prank(alice);
+            drop.claim(i, leaves[i], _proofOf(i));
+            _assertClaimed(drop, i, alice, leaves[i], UNLOCK_AT);
+        }
+    }
+
+    /// @dev The clock and a claimed index are still reported before the empty proof.
+    function test_Claim_EmptyProofErrorPrecedence() public {
+        bytes32[] memory none = new bytes32[](0);
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH14.NotYetUnlocked.selector);
         realDrop.claim(0, PRODUCTION_ROOT, none);
 
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(realDrop));
-        emit DropClaimed(DROP_HOUR, 0, alice, PRODUCTION_ROOT, uint64(UNLOCK_AT));
-        vm.prank(alice);
-        realDrop.claim(0, PRODUCTION_ROOT, none);
-        _assertClaimed(realDrop, 0, alice, PRODUCTION_ROOT, UNLOCK_AT);
-
-        vm.prank(bob);
+        drop.claim(3, leaves[3], _proofOf(3));
         vm.expectRevert(TimeLockMerkleDropH14.AlreadyClaimed.selector);
-        realDrop.claim(0, PRODUCTION_ROOT, none);
+        drop.claim(3, testRoot, none);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        drop.claim(4, testRoot, none);
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH14.DropExpired.selector);
         realDrop.claim(1, PRODUCTION_ROOT, none);
+    }
+
+    /// @dev What the rule costs: a tree of one leaf, whose leaf is its root, cannot be claimed at all.
+    function test_Claim_SingleLeafTreeCannotBeClaimed() public {
+        bytes32 only = _leafOf(0);
+        TimeLockMerkleDropH14 single = _deployWithRoot(only);
+        bytes32[] memory none = new bytes32[](0);
+        assertTrue(single.verifyLeaf(only, none));
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        single.claim(0, only, none);
+        _assertUnclaimed(single, 0);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -512,6 +594,36 @@ contract TimeLockMerkleDropH14Test is DropFixture {
         vm.expectRevert(TimeLockMerkleDropH14.ZeroAddress.selector);
         drop.sweepAfterExpiry(payable(address(0)));
         assertEq(address(drop).balance, 1 ether);
+    }
+
+    /// @dev The drop's own `receive()` would take the ETH back: the sweep would succeed and be logged while
+    /// nothing left the contract.
+    function test_Sweep_RevertsForTheDropItself() public {
+        _fund(5 ether);
+        vm.warp(EXPIRES_AT);
+
+        vm.recordLogs();
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropH14.SweepToSelf.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        assertEq(vm.getRecordedLogs().length, 0, "a refused sweep left a log");
+        assertEq(address(drop).balance, 5 ether);
+
+        // The owner and the clock are still checked first.
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH14.NotOwner.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        vm.warp(EXPIRES_AT - 1);
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropH14.NotYetExpired.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+
+        // And the balance is still there for a real recipient.
+        vm.warp(EXPIRES_AT);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 5 ether);
+        assertEq(address(drop).balance, 0);
     }
 
     function test_Sweep_RefusingRecipientRevertsAndOwnerCanRetry() public {

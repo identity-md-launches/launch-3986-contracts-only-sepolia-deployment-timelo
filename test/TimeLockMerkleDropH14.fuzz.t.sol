@@ -179,9 +179,71 @@ contract TimeLockMerkleDropH14FuzzTest is DropFixture {
         assertEq(drop.verifyLeaf(leaf, proof), MerkleProof.verify(proof, testRoot, leaf));
     }
 
-    /// @dev Trees of any size from 1 to 40 leaves: every leaf claims against its own root.
+    /// @dev `claim` never accepts an empty proof, whatever the leaf: the root itself (the one value for which
+    /// the bare Merkle check passes), a real leaf, or anything else; at any index, time and caller.
+    function testFuzz_Claim_EmptyProofNeverClaims(
+        uint256 timestamp,
+        uint256 index,
+        bytes32 leaf,
+        uint256 leafSeed,
+        address caller
+    ) public {
+        timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
+        bytes32[] memory none = new bytes32[](0);
+        vm.warp(timestamp);
+
+        vm.startPrank(caller);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        realDrop.claim(index, PRODUCTION_ROOT, none);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        realDrop.claim(index, leaf, none);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        drop.claim(index, testRoot, none);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        drop.claim(index, leaves[bound(leafSeed, 0, TREE_SIZE - 1)], none);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        drop.claim(index, leaf, none);
+        vm.stopPrank();
+
+        _assertUnclaimed(realDrop, index);
+        _assertUnclaimed(drop, index);
+    }
+
+    /// @dev `claim` succeeds exactly when the proof is not empty and the bare Merkle check passes.
+    function testFuzz_Claim_AgreesWithVerifyLeafExceptForEmptyProofs(uint256 leafSeed, uint256 cut, uint256 index)
+        public
+    {
+        uint256 leafIndex = bound(leafSeed, 0, TREE_SIZE - 1);
+        bytes32[] memory full = _proofOf(leafIndex);
+        // Walk `cut` steps up the tree: the node reached and the rest of the path. cut == full.length is the
+        // root with an empty proof.
+        cut = bound(cut, 0, full.length);
+        bytes32 node = leaves[leafIndex];
+        for (uint256 i; i < cut; ++i) {
+            node = MerkleTreeLib.hashPair(node, full[i]);
+        }
+        bytes32[] memory rest = new bytes32[](full.length - cut);
+        for (uint256 i; i < rest.length; ++i) {
+            rest[i] = full[cut + i];
+        }
+
+        vm.warp(UNLOCK_AT);
+        assertTrue(drop.verifyLeaf(node, rest));
+        if (rest.length == 0) {
+            assertEq(node, testRoot);
+            vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+            drop.claim(index, node, rest);
+            _assertUnclaimed(drop, index);
+        } else {
+            drop.claim(index, node, rest);
+            _assertClaimed(drop, index, address(this), node, UNLOCK_AT);
+        }
+    }
+
+    /// @dev Trees of any size from 2 to 40 leaves: every leaf claims against its own root. (A tree of one
+    /// leaf has no sibling to present and cannot be claimed: `test_Claim_SingleLeafTreeCannotBeClaimed`.)
     function testFuzz_Claim_TreesOfAnySize(uint256 size, uint256 salt, uint256 pick) public {
-        size = bound(size, 1, 40);
+        size = bound(size, 2, 40);
         pick = bound(pick, 0, size - 1);
         bytes32[] memory tree = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
@@ -244,6 +306,22 @@ contract TimeLockMerkleDropH14FuzzTest is DropFixture {
 
         assertEq(address(drop).balance, 0);
         assertEq(to.balance, before + amount);
+    }
+
+    /// @dev The drop is never a valid recipient of its own sweep, at any time and with any balance.
+    function testFuzz_Sweep_ToTheDropItselfAlwaysReverts(uint256 timestamp, uint256 amount) public {
+        amount = bound(amount, 0, 1_000_000 ether);
+        vm.deal(address(drop), amount);
+        vm.warp(timestamp);
+
+        vm.prank(OWNER);
+        vm.expectRevert(
+            timestamp < EXPIRES_AT
+                ? TimeLockMerkleDropH14.NotYetExpired.selector
+                : TimeLockMerkleDropH14.SweepToSelf.selector
+        );
+        drop.sweepAfterExpiry(payable(address(drop)));
+        assertEq(address(drop).balance, amount);
     }
 
     function testFuzz_Receive_AnyoneCanFundAtAnyTime(address from, uint256 amount, uint256 timestamp) public {

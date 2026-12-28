@@ -83,6 +83,16 @@ contract DropHandler is Test {
         drop.claim(index, keccak256(abi.encode(leaf)), proof);
     }
 
+    /// @dev The public root with an empty proof, from anyone, for any index: never a claim.
+    function claimWithRootOnly(uint256 indexSeed, address actor) external atCurrentTime {
+        uint256 index = bound(indexSeed, 0, 600);
+        if (currentTime < UNLOCK_AT || currentTime >= EXPIRES_AT || drop.isClaimed(index)) return;
+        bytes32 root = drop.MERKLE_ROOT();
+        vm.prank(actor);
+        vm.expectRevert(TimeLockMerkleDropH14.InvalidProof.selector);
+        drop.claim(index, root, new bytes32[](0));
+    }
+
     function deposit(uint256 amount) external atCurrentTime {
         amount = bound(amount, 0, 100 ether);
         vm.deal(address(this), amount);
@@ -99,6 +109,18 @@ contract DropHandler is Test {
         vm.prank(OWNER);
         drop.sweepAfterExpiry(to);
         if (currentTime >= EXPIRES_AT) swept += balance;
+    }
+
+    /// @dev The owner naming the drop itself as recipient: refused, so `SweptAfterExpiry` is never logged for
+    /// ETH that stayed.
+    function sweepToTheDropItself() external atCurrentTime {
+        vm.prank(OWNER);
+        vm.expectRevert(
+            currentTime < EXPIRES_AT
+                ? TimeLockMerkleDropH14.NotYetExpired.selector
+                : TimeLockMerkleDropH14.SweepToSelf.selector
+        );
+        drop.sweepAfterExpiry(payable(address(drop)));
     }
 
     function sweepAsStranger(address caller, address payable to) external atCurrentTime {

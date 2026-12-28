@@ -76,7 +76,7 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
     /// @notice The index has already been claimed.
     error AlreadyClaimed();
 
-    /// @notice The leaf and proof do not prove against `MERKLE_ROOT`.
+    /// @notice The proof is empty, or the leaf and proof do not prove against `MERKLE_ROOT`.
     error InvalidProof();
 
     /// @notice The caller is not `OWNER`.
@@ -87,6 +87,9 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
 
     /// @notice The sweep recipient is the zero address.
     error ZeroAddress();
+
+    /// @notice The sweep recipient is this contract, so no ETH would leave it.
+    error SweepToSelf();
 
     /// @notice The sweep recipient refused the ETH.
     error SweepFailed();
@@ -128,6 +131,8 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
 
     /// @notice Whether `leaf` and `proof` prove against `MERKLE_ROOT`, by OpenZeppelin's `MerkleProof.verify`
     /// (sorted-pair keccak256). Independent of time and of what has been claimed.
+    /// @dev This is the bare Merkle check, so it is true for `(MERKLE_ROOT, [])`: with an empty proof the leaf
+    /// is compared with the root itself. `claim` is stricter and refuses every empty proof.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
@@ -139,9 +144,14 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
     /// @notice Claim `index` by presenting a leaf that proves against `MERKLE_ROOT`.
     /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof`. The
     /// claimant recorded is `msg.sender`. Nothing is transferred and no other contract is called.
+    ///
+    /// An empty proof is always `InvalidProof`. `MerkleProof.verify` with no siblings only compares the leaf
+    /// with the root, and `MERKLE_ROOT` is public, so without this rule anyone could claim any index with
+    /// `claim(index, MERKLE_ROOT, [])` and no knowledge of the tree. A claim therefore needs at least one
+    /// sibling hash, which means the tree behind `MERKLE_ROOT` must have two leaves or more.
     /// @param index The claim slot to mark; each index can be claimed once.
     /// @param leaf The leaf hash, as it appears in the tree.
-    /// @param proof The sibling hashes from the leaf up to the root.
+    /// @param proof The sibling hashes from the leaf up to the root; at least one.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -151,7 +161,7 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
         uint256 word = _claimedBitmap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
 
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         // Casting to uint64 cannot truncate: inside the window block.timestamp < EXPIRES_AT < 2**64.
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -177,12 +187,14 @@ contract TimeLockMerkleDropH14 is ReentrancyGuard {
     /// @notice Send the contract's whole native ETH balance to `to`. Only `OWNER`, only once
     /// `block.timestamp >= EXPIRES_AT`.
     /// @dev Claim records are untouched. A recipient that refuses the ETH reverts the sweep and the balance
-    /// stays, so the owner can sweep again to another address.
+    /// stays, so the owner can sweep again to another address. The contract itself is refused as recipient:
+    /// its own `receive()` would take the ETH back and the sweep would be logged without any ETH leaving.
     /// @param to The recipient of the balance.
     function sweepAfterExpiry(address payable to) external nonReentrant {
         if (msg.sender != OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroAddress();
+        if (to == address(this)) revert SweepToSelf();
 
         uint256 amount = address(this).balance;
         emit SweptAfterExpiry(to, amount);

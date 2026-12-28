@@ -53,15 +53,16 @@ Views
 1. `NotYetUnlocked()` if `block.timestamp < UNLOCK_AT`
 2. `DropExpired()` if `block.timestamp >= EXPIRES_AT`
 3. `AlreadyClaimed()` if the index is already claimed
-4. `InvalidProof()` if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false
+4. `InvalidProof()` if `proof` is empty, or if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false
 
 then sets the index's bit, stores `msg.sender`, the leaf and `uint64(block.timestamp)`, and emits
 `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`.
 It is not payable, transfers nothing and calls no other contract.
 
 `sweepAfterExpiry(address payable to)` — `nonReentrant`; reverts `NotOwner()` unless the caller is `OWNER`,
-`NotYetExpired()` while `block.timestamp < EXPIRES_AT`, `ZeroAddress()` for a zero recipient and
-`SweepFailed()` if the recipient refuses the ETH (the balance then stays and the owner can sweep again to
+`NotYetExpired()` while `block.timestamp < EXPIRES_AT`, `ZeroAddress()` for a zero recipient,
+`SweepToSelf()` if the recipient is the drop itself (its own `receive()` would take the ETH back, and the
+sweep would be logged with nothing having left) and `SweepFailed()` if the recipient refuses the ETH (the balance then stays and the owner can sweep again to
 another address). It sends the whole balance and emits `SweptAfterExpiry(address indexed to, uint256 amount)`.
 It can be called any number of times after expiry and succeeds with an empty balance.
 
@@ -79,40 +80,63 @@ There is no fallback: any other selector reverts.
 
 ## Assumptions
 
-These are the conditions the contract is correct under. They follow from the interface the brief fixes; the
-contract implements that interface exactly and adds no check the brief does not ask for.
+These are the conditions the contract is correct under. They follow from the interface the brief fixes. The
+contract implements that interface and adds one check the brief does not spell out: `claim` refuses an empty
+proof (see below).
 
 ### What a claim does and does not prove
 
 `claim` is given a **leaf hash**, not the data the leaf was built from, and the brief does not say how the
-leaves of this tree are encoded. So the contract proves one thing: *the caller presented a 32-byte value and a
-path that hash up to `MERKLE_ROOT`*. It cannot and does not check that:
+leaves of this tree are encoded. So the contract proves one thing: *the caller presented a 32-byte value and
+at least one sibling hash that together hash up to `MERKLE_ROOT`*.
 
-- **the leaf belongs to that index.** The same leaf and proof are accepted for any unclaimed index
-  (`test_Documented_LeafIsNotBoundToIndexOrCaller`).
-- **the leaf belongs to the caller.** The claimant recorded is whoever sent the transaction. A proof becomes
-  public the moment its transaction is broadcast, and someone who sees it can submit it first, for the same
-  index or for others.
-- **the value is a leaf rather than a node.** `MerkleProof.verify` accepts any node of the tree with the rest
-  of its path, and in particular accepts the root itself with an empty proof. `MERKLE_ROOT` is public, so
-  `claim(i, MERKLE_ROOT, [])` succeeds for any unclaimed `i` inside the window
-  (`test_Documented_RootWithEmptyProofVerifies`). If the tree has a single leaf this is the legitimate claim,
-  which is why the contract does not refuse it.
+**The public root alone claims nothing.** `MerkleProof.verify` with an empty proof only compares the leaf with
+the root, and `MERKLE_ROOT` is a public constant, so the bare check passes for `(MERKLE_ROOT, [])` for anyone.
+`claim` therefore reverts `InvalidProof()` for every empty proof (`test_Claim_RootWithEmptyProofReverts`,
+`testFuzz_Claim_EmptyProofNeverClaims`). Two things follow:
+
+- **The tree behind `MERKLE_ROOT` must have at least two leaves.** A tree of one leaf, whose leaf is its root,
+  has no sibling to present and cannot be claimed at all (`test_Claim_SingleLeafTreeCannotBeClaimed`). The
+  requester should confirm this of the production tree before launch; it cannot be checked from here.
+- **`verifyLeaf` is the bare Merkle check**, exactly as the brief defines it, and still returns true for
+  `(MERKLE_ROOT, [])`. A front end that uses it to pre-check a claim must also require a non-empty proof.
+
+What the contract still cannot check, because it would need the leaf encoding:
+
+- **that the leaf belongs to that index.** The same leaf and proof are accepted for any unclaimed index
+  (`test_Documented_LeafIsNotBoundToIndexOrCaller`). Uniqueness is per index, not per leaf.
+- **that the leaf belongs to the caller.** The claimant recorded is whoever sent the transaction. A proof
+  becomes public the moment its transaction is broadcast, and someone who sees it can submit it first, for the
+  same index or for others (`test_Documented_PendingClaimCanBeCopied`).
+- **that the value is a leaf rather than an inner node.** Leaves and nodes are not told apart, so any node of
+  the tree below the root is accepted with the rest of its path; every element of a broadcast proof is such a
+  node (`test_Documented_InnerNodeIsAcceptedAsLeaf`).
+
+So before any honest claim is broadcast, only someone holding a leaf (or node) and its path can claim. After
+one has been broadcast, anyone can reuse what it revealed.
 
 Consequences the operator should plan for:
 
 - A `DropClaimed` event or a `claimRecord` is evidence of eligibility only together with an off-chain check.
   Whatever consumes them (the cee.wtf site, a later reward, a leaderboard) must recompute the expected leaf
   for the `(index, claimant)` pair from the published tree and honour the record only if it equals the `leaf`
-  recorded. Records whose leaf is the root, an inner node, or another index's leaf should be ignored.
+  recorded. Records whose leaf is an inner node or another index's leaf should be ignored.
 - An index can be taken by someone it was not meant for; the intended claimant then gets `AlreadyClaimed` and
   the record cannot be corrected, because there is no admin function that can. Nothing of value is lost on
   chain, since a claim moves no funds, but the on-chain record for that index is spent.
 - Because no funds or tokens move on a claim, none of this puts any ETH in the contract at risk.
 
-If the requester wants the chain itself to enforce "this index, this wallet", the leaf has to be computed in
-the contract from `index` and `msg.sender` (and hashed twice, to rule out inner nodes), which needs the tree's
-leaf encoding and is a different interface from the one requested here.
+#### Open item for the requester: the leaf encoding
+
+Closing the three points above on chain means `claim` computing the expected leaf itself and refusing any
+other, for example `keccak256(bytes.concat(keccak256(abi.encode(index, msg.sender))))` (hashed twice to rule
+out inner nodes), with the same signature, errors and event. That is only possible with the **exact encoding
+of the leaves of the tree behind `MERKLE_ROOT`**, which is in neither the brief nor this repository. It was
+not guessed: an encoding that differs from the real tree would make every genuine claim revert
+`InvalidProof()` for the whole window, with no way to repair a deployed contract. Whether the leaves commit to
+an index, to a wallet, to both or to neither (a bearer secret, where presenting the leaf is the entitlement)
+is the requester's design. Until the requester supplies the encoding, the behaviour above is the behaviour of
+the interface as requested, and the off-chain check is what makes a record meaningful.
 
 ### Other assumptions
 
@@ -131,7 +155,7 @@ leaf encoding and is a different interface from the one requested here.
 | Who     | Can                                                                              | Cannot                                                                                         |
 |---------|----------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
 | `OWNER` | after `EXPIRES_AT`, send the contract's whole ETH balance to an address it picks | sweep earlier; claim on anyone's behalf; edit or delete a claim; change the root, the window or the owner; pause; upgrade |
-| Anyone  | claim inside the window with a valid proof; send ETH; read everything            | anything else                                                                                  |
+| Anyone  | claim inside the window with a valid, non-empty proof; send ETH; read everything | anything else                                                                                  |
 | The factory and the wallet that sends the launch transaction | nothing                                     | they have no role: the owner is a constant, not `msg.sender` or `tx.origin`                    |
 
 The owner is the launch's owner address, written into the bytecode because the brief asks for a constructor
@@ -151,19 +175,25 @@ Before `UNLOCK_AT` (the requester)
 
 - Keep the tree behind `MERKLE_ROOT` and confirm that the root and the two timestamps above are the intended
   ones; they cannot be changed after deployment.
+- Confirm that the tree has at least two leaves: `claim` refuses an empty proof, so a one-leaf tree cannot be
+  claimed.
+- Decide the open item above (the leaf encoding) before launch if the chain itself should enforce "this
+  index, this wallet"; it cannot be added to a deployed contract.
 - Publish, or hand to each participant, their `index`, `leaf` and `proof`, and state the leaf encoding so
   that records can be checked as described above.
 
 During the window
 
-- Participants call `claim(index, leaf, proof)`; `verifyLeaf` and `isWindowOpen` let a front end check first
-  without spending gas.
+- Participants call `claim(index, leaf, proof)`; `verifyLeaf` (together with a non-empty proof) and
+  `isWindowOpen` let a front end check first without spending gas.
+- Claims are first come, first served per index and a pending claim can be copied; a participant who needs
+  their own address on the record should send the claim early and may prefer a private transaction route.
 - Whatever consumes `DropClaimed` applies the off-chain leaf check.
 
 After `EXPIRES_AT` (the owner)
 
 - If the contract holds ETH, call `sweepAfterExpiry(to)` from the owner address with a recipient that can
-  receive ETH. Nothing else ever needs to be done; claim records stay readable for good.
+  receive ETH (not the zero address and not the drop itself). Nothing else ever needs to be done; claim records stay readable for good.
 
 ### After launch
 
@@ -194,9 +224,9 @@ permissions, no environment variables, no network: the tests pass in any order a
 
 | File                                         | What it shows                                                                                   |
 |----------------------------------------------|-------------------------------------------------------------------------------------------------|
-| `test/TimeLockMerkleDropH14.t.sol`           | Unit and `vm.warp` tests: constants; revert at `UNLOCK_AT - 1`; valid claim at `UNLOCK_AT` and at `EXPIRES_AT - 1`; duplicate claim reverts; revert at `EXPIRES_AT`; invalid proofs; order of the errors; the packed bitmap, read straight from storage; ETH in; sweep gating by caller, time and recipient; re-entry into the sweep |
-| `test/TimeLockMerkleDropH14.fuzz.t.sol`      | Fuzz tests of the same rules over arbitrary timestamps, indices, callers, leaves, proofs, tree sizes and amounts |
-| `test/TimeLockMerkleDropH14.invariant.t.sol` | Invariants under random sequences of claims, deposits, sweeps and time: ETH leaves only by the owner's sweep after expiry; claims happen only inside the window, once per index, and never change |
+| `test/TimeLockMerkleDropH14.t.sol`           | Unit and `vm.warp` tests: constants; revert at `UNLOCK_AT - 1`; valid claim at `UNLOCK_AT` and at `EXPIRES_AT - 1`; duplicate claim reverts; revert at `EXPIRES_AT`; invalid proofs; the public root with an empty proof never claims; order of the errors; the packed bitmap, read straight from storage; ETH in; sweep gating by caller, time and recipient; re-entry into the sweep |
+| `test/TimeLockMerkleDropH14.fuzz.t.sol`      | Fuzz tests of the same rules over arbitrary timestamps, indices, callers, leaves, proofs, tree sizes and amounts; an empty proof never claims; `claim` agrees with `verifyLeaf` for every node of the tree except the root |
+| `test/TimeLockMerkleDropH14.invariant.t.sol` | Invariants under random sequences of claims, deposits, sweeps and time: ETH leaves only by the owner's sweep after expiry; claims happen only inside the window, once per index, and never change; the root alone and a sweep to the drop itself are refused throughout |
 | `test/LaunchRehearsal.t.sol`                 | CREATE2 deployment from the creation code alone on chain id 11155111 at any timestamp; the owner is neither the factory nor the sender; runtime size and no `DELEGATECALL`, `CALLCODE` or `SELFDESTRUCT`; the deploy script |
 
 How valid claims are tested: the leaves behind the production root are not in this repository, so a
@@ -204,7 +234,7 @@ multi-leaf proof against it cannot be built here. The fixture (`test/utils/DropF
 contract with its real constructor and then replaces, in the deployed runtime code, the 32 bytes of
 `MERKLE_ROOT` with the root of a 12-leaf test tree. Every other byte is the production contract's. The
 unmodified contract is tested alongside it for the constants, the time gates, the rejection of unknown leaves
-and the root-with-empty-proof case.
+and the refusal of the production root presented with an empty proof.
 
 Not tested, because it cannot be from here: that the production root is the root of the tree the requester
 intends, and that real participants' proofs verify against it. `verifyLeaf` on the deployed contract answers
@@ -218,7 +248,9 @@ that for any leaf and proof at no cost.
 | Accepting ETH                       | `receive()` with an `EthReceived` event  | the brief speaks of an "optional native ETH balance" to sweep                   |
 | Sweep with an empty balance         | succeeds, emits amount 0                 | harmless, and simpler for the owner than a revert                               |
 | Sweep to the zero address           | reverts `ZeroAddress()`                  | it would burn the balance                                                       |
-| Extra errors and events             | `NotOwner`, `NotYetExpired`, `ZeroAddress`, `SweepFailed`; `EthReceived`, `SweptAfterExpiry` | the brief names the claim's errors and event only |
+| Sweep to the drop itself            | reverts `SweepToSelf()`                  | no ETH would leave, yet `SweptAfterExpiry` would be logged                      |
+| Claim with an empty proof           | reverts `InvalidProof()`                 | otherwise the public root is its own proof and anyone claims any index          |
+| Extra errors and events             | `NotOwner`, `NotYetExpired`, `ZeroAddress`, `SweepToSelf`, `SweepFailed`; `EthReceived`, `SweptAfterExpiry` | the brief names the claim's errors and event only |
 | Types of `UNLOCK_AT` / `EXPIRES_AT` | `uint256`                                | compared with `block.timestamp` without a cast                                  |
 | Optimizer and EVM version           | 200 runs, `cancun`                       | defaults suited to Sepolia; the contract is far below the size limit            |
 
