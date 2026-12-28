@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH14",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Sepolia contracts-only launch of the standalone Solidity 0.8.24 TimeLockMerkleDropH14 (TLMD14), Hour 14 of the Secret Santa hourly drop for cee.wtf. The accepted implementation has no constructor arguments and no timestamp-dependent constructor checks. Constants: DROP_HOUR=14, UNLOCK_AT=1798700400, EXPIRES_AT=1798786800, MERKLE_ROOT=0xc33d7716fe8907bcd451116fbddf5f1b3ace1e1a9eae2b2ef54a9d4940eba865. The claim window includes unlock and excludes expiry, lasting exactly 86400 seconds. OWNER is fixed in source to the approved launch owner, 0x293a101c65a367263141e0f354f1c6fcd190cef3; the factory and deployment sender receive no authority. The only privileged action is the reentrancy-guarded sweepAfterExpiry, available to OWNER at or after expiry for optional native ETH. This non-token claim vault has totalSupply 0, no fees, pausing, upgrades or ownership transfer. Deployment requires no ETH funding, dependencies or initialization calls. Production multi-leaf proofs were not supplied; existing multi-leaf tests use an explicitly substituted test root, not fabricated production proofs."
+}
